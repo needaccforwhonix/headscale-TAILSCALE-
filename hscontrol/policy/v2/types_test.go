@@ -2343,6 +2343,8 @@ func TestUnmarshalPolicy(t *testing.T) {
 					t.Fatalf("unmarshalling: got err %v; want error %q", err, tt.wantErr)
 				}
 
+				requireSentences(t, []byte(tt.input), err)
+
 				return // Skip the rest of the test if we expected an error
 			}
 
@@ -2462,6 +2464,8 @@ func TestUnmarshalPolicyCommentsMatchPlainJSON(t *testing.T) {
 			got, err := unmarshalPolicy([]byte(tt.input))
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				requireSentences(t, []byte(tt.input), err)
+
 				return
 			}
 
@@ -2483,6 +2487,68 @@ func mp(pref string) netip.Prefix { return netip.MustParsePrefix(pref) }
 func ap(addr string) *netip.Addr  { return new(netip.MustParseAddr(addr)) }
 func pp(pref string) *Prefix      { return new(Prefix(mp(pref))) }
 func p(pref string) Prefix        { return Prefix(mp(pref)) }
+
+func TestResolveUserDomainUsesCurrentUsers(t *testing.T) {
+	const allowed = "alice@allowed.example"
+
+	tests := []struct {
+		name      string
+		email     string
+		nodeUser  *types.User
+		tags      []string
+		omitUsers bool
+		omitKey   bool
+		twoUsers  bool
+		want      bool
+	}{
+		{name: "current user revoked", email: "alice@removed.example", nodeUser: &types.User{ID: 1, Email: allowed}},
+		{name: "current user joined", email: allowed, nodeUser: &types.User{ID: 1, Email: "alice@removed.example"}, want: true},
+		{name: "current user unchanged", email: allowed, nodeUser: &types.User{ID: 1, Email: allowed}, want: true},
+		{name: "second matching user", email: allowed, nodeUser: &types.User{ID: 2}, twoUsers: true, want: true},
+		{name: "association without foreign key", email: allowed, nodeUser: &types.User{ID: 1}, omitKey: true, want: true},
+		{name: "cleared email", nodeUser: &types.User{ID: 1, Email: allowed}},
+		{name: "malformed email", email: "alice.allowed.example", nodeUser: &types.User{ID: 1, Email: allowed}},
+		{name: "case folded domain", email: "alice@ALLOWED.EXAMPLE", nodeUser: &types.User{ID: 1}, want: true},
+		{name: "domain suffix", email: "alice@allowed.example.evil", nodeUser: &types.User{ID: 1, Email: allowed}},
+		{name: "domain prefix", email: "alice@notallowed.example", nodeUser: &types.User{ID: 1, Email: allowed}},
+		{name: "user missing from current list", omitUsers: true, nodeUser: &types.User{ID: 1, Email: allowed}},
+		{name: "different user ID", email: allowed, nodeUser: &types.User{ID: 2, Email: allowed}},
+		{name: "unhydrated owner", email: allowed},
+		{name: "tagged node", email: allowed, nodeUser: &types.User{ID: 1, Email: allowed}, tags: []string{"tag:server"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			users := types.Users{{ID: 1, Name: allowed, Email: tt.email}}
+			if tt.twoUsers {
+				users = append(users, types.User{ID: 2, Email: allowed})
+			}
+
+			if tt.omitUsers {
+				users = nil
+			}
+
+			userID := new(uint(1))
+			if tt.omitKey {
+				userID = nil
+			}
+
+			nodes := types.Nodes{{
+				ID: 1, IPv4: ap("100.64.0.1"), UserID: userID, User: tt.nodeUser, Tags: tt.tags,
+			}}
+			token := Username("user:*@allowed.example")
+			addresses, err := token.Resolve(nil, users, nodes.ViewSlice())
+			require.NoError(t, err)
+
+			var want []netip.Prefix
+			if tt.want {
+				want = []netip.Prefix{mp("100.64.0.1/32")}
+			}
+
+			require.ElementsMatch(t, want, addresses.Prefixes())
+		})
+	}
+}
 
 func TestResolvePolicy(t *testing.T) {
 	users := map[string]types.User{
@@ -5726,6 +5792,8 @@ func TestUnmarshalGrants(t *testing.T) {
 					t.Fatalf("expected error containing %q, got nil", tt.wantErr)
 				}
 
+				requireSentences(t, []byte(tt.input), err)
+
 				if !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("expected error containing %q, got %q", tt.wantErr, err.Error())
 				}
@@ -6482,6 +6550,7 @@ func TestUnmarshalPolicySSHTests(t *testing.T) {
 			}
 
 			require.Error(t, err)
+			requireSentences(t, []byte(tc.input), err)
 			require.ErrorIs(
 				t,
 				err, tc.wantErr,
@@ -6518,6 +6587,7 @@ func TestValidateCapabilityName(t *testing.T) {
 		{name: "custom domain allowed", cap: "example.com/cap/foo", wantErr: nil},
 		{name: "allowlisted tailscale cap", cap: "tailscale.com/cap/drive", wantErr: nil},
 		{name: "setec secrets cap allowed", cap: "tailscale.com/cap/secrets", wantErr: nil},
+		{name: "tailsql cap allowed", cap: "tailscale.com/cap/tailsql", wantErr: nil},
 		{name: "non-allowlisted tailscale cap rejected", cap: "tailscale.com/cap/nope", wantErr: ErrCapNameTailscaleDomain},
 		{name: "url scheme rejected", cap: "https://tailscale.com/cap/drive", wantErr: ErrCapNameInvalidForm},
 	}
@@ -6642,6 +6712,8 @@ func TestPolicyMetadataFields(t *testing.T) {
 
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				requireSentences(t, []byte(tt.policy), err)
+
 				return
 			}
 
@@ -6736,6 +6808,7 @@ func TestUnmarshalPolicyMaxDstPorts(t *testing.T) {
 
 			if tt.wantErr {
 				require.ErrorIs(t, err, ErrTooManyDstPorts)
+				requireSentences(t, []byte(tt.policy), err)
 
 				return
 			}
@@ -6901,4 +6974,17 @@ func TestSetPolicyBareAtToken(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestParsePolicy(t *testing.T) {
+	pol, err := ParsePolicy([]byte(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`))
+	require.NoError(t, err)
+	require.NotNil(t, pol)
+
+	_, err = ParsePolicy([]byte(`{"acls":[{"action":"accept","src":["group:missing"],"dst":["*:*"]}]}`))
+	require.ErrorIs(t, err, ErrGroupNotDefined)
+
+	pol, err = ParsePolicy([]byte(""))
+	require.NoError(t, err)
+	require.Nil(t, pol)
 }

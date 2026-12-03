@@ -203,7 +203,7 @@ func (h *Headscale) handleLogout(
 	if node.IsExpired() {
 		log.Trace().
 			EmbedObject(node).
-			Interface("reg.req", req).
+			Interface("reg.req", registerRequestForLog(req)).
 			Bool("unexpected", true).
 			Msg("Node key expired, forcing re-authentication")
 
@@ -288,7 +288,7 @@ func (h *Headscale) handleLogout(
 		expiry = now
 	}
 
-	updatedNode, c, err := h.state.SetNodeExpiry(node.ID(), &expiry)
+	updatedNode, c, err := h.state.ExpireNodeAt(node.ID(), expiry)
 	h.Change(c)
 
 	if err != nil {
@@ -329,6 +329,8 @@ func nodeToRegisterResponse(node types.NodeView) *tailcfg.RegisterResponse {
 
 const maxFollowupURLLength = 2048
 
+var errFollowupUnparsable = errors.New("followup URL does not parse")
+
 func (h *Headscale) waitForFollowup(
 	ctx context.Context,
 	followup string,
@@ -340,7 +342,8 @@ func (h *Headscale) waitForFollowup(
 
 	fu, err := url.Parse(followup)
 	if err != nil {
-		return nil, NewHTTPError(http.StatusUnauthorized, "invalid followup URL", err)
+		// Every parse error may quote the URL, and the URL holds the auth ID.
+		return nil, NewHTTPError(http.StatusUnauthorized, "invalid followup URL", errFollowupUnparsable)
 	}
 
 	followupReg, err := types.AuthIDFromString(strings.ReplaceAll(fu.Path, "/register/", ""))
@@ -348,12 +351,12 @@ func (h *Headscale) waitForFollowup(
 		return nil, NewHTTPError(http.StatusUnauthorized, "invalid registration ID", err)
 	}
 
-	if reg, ok := h.state.GetAuthCacheEntry(followupReg); ok {
+	if reg, ok := h.state.GetAuthCacheEntryForFollowup(followupReg); ok {
 		// The followup poll is only authenticated by the auth ID in the
 		// URL, so fail closed unless the Noise session asking for the
 		// result was started with the same machine key that opened the
-		// registration. Check before waiting: the session hands out one
-		// verdict, which another machine must not take from the owner.
+		// registration. Check before waiting: another machine must neither
+		// read the owner's identity nor displace its waiting follow-up.
 		// [State.HandleNodeFromAuthPath] builds the node from this cached
 		// [types.RegistrationData.MachineKey]. [Headscale.handleRegister]
 		// and [Headscale.handleLogout] apply the same check.
@@ -365,16 +368,15 @@ func (h *Headscale) waitForFollowup(
 			)
 		}
 
-		superseded := reg.Park()
-
-		var verdict types.AuthVerdict
 		select {
 		// Prefer a completed registration even if the context has also
 		// expired. When both are ready, a plain select picks at random and
 		// would discard a successful registration as a spurious timeout
 		// (issue #3385).
-		case verdict = <-reg.WaitForAuth():
+		case <-reg.WaitForAuth():
 		default:
+			superseded := reg.Park()
+
 			select {
 			case <-ctx.Done():
 				return nil, NewHTTPError(http.StatusUnauthorized, "registration timed out", ctx.Err())
@@ -384,19 +386,26 @@ func (h *Headscale) waitForFollowup(
 				return nil, NewHTTPError(
 					http.StatusConflict, "superseded by a newer followup request", nil,
 				)
-			case verdict = <-reg.WaitForAuth():
+			case <-reg.WaitForAuth():
 			}
 		}
 
-		h.state.DeleteAuthCacheEntry(followupReg)
-
+		verdict := reg.Verdict()
 		if verdict.Accept() {
 			if !verdict.Node.Valid() {
 				// registration is expired in the cache, instruct the client to try a new registration
 				return h.reqToNewRegisterResponse(regData)
 			}
 
-			return nodeToRegisterResponse(verdict.Node), nil
+			// The verdict is as old as the approval; the node may have been
+			// deleted or expired since, which the client's first map
+			// request would find.
+			node, ok := h.state.GetNodeByID(verdict.Node.ID())
+			if !ok || node.IsExpired() {
+				return h.reqToNewRegisterResponse(regData)
+			}
+
+			return nodeToRegisterResponse(node), nil
 		}
 	}
 
@@ -417,7 +426,7 @@ func (h *Headscale) reqToNewRegisterResponse(
 
 	authRegReq := types.NewRegisterAuthRequest(regData)
 
-	log.Info().Msgf("new followup node registration using auth id: %s", newAuthID)
+	log.Info().Msgf("new followup node registration using auth id: %s", newAuthID.Hidden())
 
 	err = h.state.SetAuthCacheEntry(newAuthID, authRegReq)
 	if err != nil {
@@ -427,6 +436,24 @@ func (h *Headscale) reqToNewRegisterResponse(
 	return &tailcfg.RegisterResponse{
 		AuthURL: h.authProvider.RegisterURL(newAuthID),
 	}, nil
+}
+
+// registerRequestForLog is req without what lets a reader of the log act as
+// the node: the auth key, an OAuth token, and the auth ID in the follow-up
+// URL, each cut to its kind as the request log cuts a secret.
+func registerRequestForLog(req tailcfg.RegisterRequest) tailcfg.RegisterRequest {
+	if req.Auth != nil {
+		authKey := types.HideSecrets(req.Auth.AuthKey)
+		if authKey == req.Auth.AuthKey && authKey != "" {
+			authKey = "***" // a key of the old form has no kind
+		}
+
+		req.Auth = &tailcfg.RegisterResponseAuth{AuthKey: authKey}
+	}
+
+	req.Followup = types.HideSecrets(req.Followup)
+
+	return req
 }
 
 // registrationDataFromRequest keeps only auth and confirmation metadata;
@@ -521,7 +548,7 @@ func (h *Headscale) handleRegisterWithAuthKey(
 	log.Trace().
 		Caller().
 		Interface("reg.resp", resp).
-		Interface("reg.req", req).
+		Interface("reg.req", registerRequestForLog(req)).
 		EmbedObject(node).
 		Msg("RegisterResponse")
 
@@ -558,7 +585,7 @@ func (h *Headscale) handleRegisterInteractive(
 		return nil, authAdmissionError(err)
 	}
 
-	log.Info().Msgf("starting node registration using auth id: %s", authID)
+	log.Info().Msgf("starting node registration using auth id: %s", authID.Hidden())
 
 	return &tailcfg.RegisterResponse{
 		AuthURL: h.authProvider.RegisterURL(authID),

@@ -8,8 +8,8 @@ Tailscale ecosystem that cannot talk to Headscale today works: the
 
 It is **not** a port of the whole Tailscale API. Ported endpoints are added one
 at a time, only as we need them; a headscale-native v2 endpoint may use
-headscale's own conventions. The headscale-native admin API stays at `/api/v1`
-(`hscontrol/api/v1`). This guide is for the endpoints **ported from Tailscale**.
+headscale's own conventions. The headscale-native admin API is API v0, at
+`/api/headscale/v0` (`hscontrol/api/headscale/v0`). This guide is for the endpoints **ported from Tailscale**.
 
 [Terraform/OpenTofu provider]: https://registry.terraform.io/providers/tailscale/tailscale/latest
 [tscli]: https://github.com/jaxxstorm/tscli
@@ -41,7 +41,9 @@ headscale's own conventions. The headscale-native admin API stays at `/api/v1`
   token is scope-limited**, the middleware checks the operation's declared scope
   against the token's grant (`scope.Grants`, where a write scope subsumes its
   `:read` and `all`/`all:read` are super-scopes). The two are told apart by
-  credential prefix.
+  credential prefix. A token without the scope is refused as Tailscale does
+  (`scopeRefusal`): 403 when it holds the `:read` half of a write scope, 404
+  `"not found"` otherwise.
 - Resolve one entity by id with a typed getter (`GetNodeByID`, `GetUserByID`,
   `GetAPIKeyByID`, `GetPreAuthKeyByID`); add one to state/db if it is missing
   rather than scanning a `List`. Build responses from the view accessors
@@ -93,6 +95,24 @@ tolerating `RequestTags` that are a subset of the key's tags.
 code through this; `.github/workflows/tailscale-action-integration.yaml` covers
 the GitHub Action. User-facing setup is in `docs/ref/api.md`.
 
+## Intentional differences from Tailscale
+
+Each has a test whose comment gives Tailscale's answer, Headscale's, the
+reason and the recording (`hscontrol/testdata/tailscale_api/probe-*`).
+
+- `POST /device/{id}/tags` with `[]` or `null` is 200 and changes nothing;
+  Tailscale answers 400. Terraform's destroy sends it.
+  `TestAPIv2DeviceTagsEmptyIsNoChange`.
+- `POST /device/{id}/authorized` with `false` is 400: Headscale has no device
+  approval (#2176). `TestAPIv2DeviceDeauthorizeRefused`.
+- `POST /device/{id}/routes` with one exit prefix approves and reports both.
+  `TestAPIv2DeviceOneExitPrefix`.
+- A key description over 50 characters is refused (422); Tailscale truncates it to 50. Tailscale refuses characters such as `.` `:` `@`; Headscale accepts all.
+  `TestAPIv2KeyDescription`.
+
+Known differences not yet removed are listed with a reason in
+`apiv2CompatSkipReasons` (`hscontrol/apiv2_compat_test.go`).
+
 ## Adding an endpoint
 
 Worked example: the keys resource (`keys.go`) = Tailscale auth keys = Headscale
@@ -133,11 +153,8 @@ compat`; declare its `Errors`; enforce the tailnet and scope. Map state
    nix dev shell; a missing binary fails the test. _Acceptance: `nix develop -c
 go test ./hscontrol/servertest/ -run TestAPIv2` is green._
 
-7. **Update the CLI** only if the v2 operation fully replaces a v1 one. Tailscale
+7. **Leave the CLI alone.** It speaks `/api/headscale/v0`, not v2. Tailscale
    has no separate key-expire verb (its `DELETE` _is_ the revoke), so v2 maps
    `DELETE` to a soft revoke: the key stays retrievable with `invalid: true`
-   until the collector reaps it (`preauth_keys.revoked_retention`; keys still
-   backing a node are kept), the
-   equivalent of v1 `preauthkeys expire`. `headscale preauthkeys` still stays on
-   v1 for now (it is the cross-user admin surface), but the verb gap that
-   previously blocked migration is closed.
+   until the collector reaps it (`credentials.revoked_retention`; keys still
+   backing a node are kept), as v0 and `headscale auth keys delete` do.

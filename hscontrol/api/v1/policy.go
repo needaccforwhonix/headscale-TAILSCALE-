@@ -1,3 +1,5 @@
+// TODO(0.33): remove with /api/v1.
+
 package apiv1
 
 import (
@@ -10,7 +12,6 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/util"
 )
 
 func init() {
@@ -25,9 +26,11 @@ type PolicyRequestBody struct {
 
 // PolicyResponseBody is the v1.GetPolicyResponse/SetPolicyResponse body. Fields
 // carry no omitempty so zero values are emitted (EmitUnpopulated parity).
+// UpdatedAt is null in file mode, as 0.29 sent it; web UIs read null as a
+// policy they cannot edit.
 type PolicyResponseBody struct {
-	Policy    string    `json:"policy"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Policy    string     `json:"policy"`
+	UpdatedAt *time.Time `json:"updatedAt" nullable:"true"`
 }
 
 type (
@@ -43,8 +46,9 @@ type (
 		Body PolicyResponseBody
 	}
 
+	// The gateway read a request without a body as an empty one.
 	checkPolicyInput struct {
-		Body PolicyRequestBody
+		Body *PolicyRequestBody `required:"false"`
 	}
 	checkPolicyOutput struct {
 		Body struct{}
@@ -69,11 +73,11 @@ func registerPolicy(api huma.API, b Backend) {
 
 			out := &getPolicyOutput{}
 			out.Body.Policy = p.Data
-			out.Body.UpdatedAt = p.UpdatedAt
+			out.Body.UpdatedAt = &p.UpdatedAt
 
 			return out, nil
 		case types.PolicyModeFile:
-			absPath := util.AbsolutePathFromConfigPath(b.Cfg.Policy.Path)
+			absPath := b.Cfg.AbsPath(b.Cfg.Policy.Path)
 
 			f, err := os.Open(absPath)
 			if err != nil {
@@ -115,7 +119,7 @@ func registerPolicy(api huma.API, b Backend) {
 			)
 		}
 
-		updated, cs, err := b.State.UpdatePolicy([]byte(in.Body.Policy))
+		updated, cs, err := b.State.UpdatePolicy([]byte(in.Body.Policy)) //nolint:contextcheck // the policy store has a deadline of its own, under the policy lock
 		b.Change(cs...)
 
 		if err != nil {
@@ -124,7 +128,7 @@ func registerPolicy(api huma.API, b Backend) {
 
 		out := &setPolicyOutput{}
 		out.Body.Policy = updated.Data
-		out.Body.UpdatedAt = updated.UpdatedAt
+		out.Body.UpdatedAt = &updated.UpdatedAt
 
 		return out, nil
 	})
@@ -138,6 +142,11 @@ func registerPolicy(api huma.API, b Backend) {
 		Tags:        []string{"Policy"},
 		Security:    bearerAuth,
 	}, func(ctx context.Context, in *checkPolicyInput) (*checkPolicyOutput, error) {
+		// 0.29 passed an empty policy; only a write must refuse one.
+		if in.Body == nil || in.Body.Policy == "" {
+			return &checkPolicyOutput{}, nil
+		}
+
 		err := b.State.ValidatePolicy([]byte(in.Body.Policy))
 		if err != nil {
 			return nil, mapError(err.Error(), err)

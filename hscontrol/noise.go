@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -18,6 +20,7 @@ import (
 	"github.com/go-chi/metrics"
 	"github.com/juanfont/headscale/hscontrol/capver"
 	"github.com/juanfont/headscale/hscontrol/dns"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
@@ -124,6 +127,13 @@ func (h *Headscale) NoiseUpgradeHandler(
 		return
 	}
 
+	tracked, ok := h.noiseTunnels.add(noiseConn)
+	if !ok {
+		_ = noiseConn.Close()
+
+		return
+	}
+
 	ns.conn = noiseConn
 	ns.machineKey = ns.conn.Peer()
 	ns.protocolVersion = ns.conn.ProtocolVersion()
@@ -134,6 +144,9 @@ func (h *Headscale) NoiseUpgradeHandler(
 	// a single hijacked connection from /ts2021, using [netutil.NewOneConnListener]
 
 	r := chi.NewRouter()
+
+	// Outermost, so shutdown waits for the whole request, logging included.
+	r.Use(h.noiseTunnels.handler)
 
 	// Limit request body size to prevent unauthenticated OOM attacks.
 	// The Noise handshake accepts any machine key without checking
@@ -152,7 +165,7 @@ func (h *Headscale) NoiseUpgradeHandler(
 			return r.Method == http.MethodOptions
 		},
 	}))
-	r.Use(middleware.RequestID)
+	r.Use(requestID)
 
 	// The outer router resolved trusted_proxies on req before the
 	// upgrade; pin that value across the hijack so /machine/* logs the
@@ -207,7 +220,7 @@ func (h *Headscale) NoiseUpgradeHandler(
 
 	// Serve returns once the listener is drained; the connection outlives it.
 	_ = newNoiseHTTPServer(r, types.HTTPTimeout).
-		Serve(netutil.NewOneConnListener(noiseConn, nil))
+		Serve(netutil.NewOneConnListener(tracked, nil))
 }
 
 // newNoiseHTTPServer builds the server for one Noise tunnel. The hijack drops
@@ -344,7 +357,7 @@ func (ns *noiseServer) C2NResponseHandler(
 
 	nv, ok := ns.headscale.state.GetNodeByID(nodeID)
 	if !ok {
-		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore))
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", nil))
 		return
 	}
 
@@ -641,7 +654,7 @@ func (ns *noiseServer) sshActionHoldAndDelegate(
 	// and tailssh only expands it literally.
 	q := holdURL.Query()
 	q.Set("local_user", localUser)
-	q.Set("auth_id", authID.String())
+	q.Set("auth_id", authID.Raw())
 	holdURL.RawQuery = q.Encode()
 
 	action.HoldAndDelegate = holdURL.String()
@@ -656,7 +669,7 @@ func (ns *noiseServer) sshActionHoldAndDelegate(
 	)
 
 	reqLog.Info().Caller().
-		Str("auth_id", authID.String()).
+		Str("auth_id", authID.Hidden()).
 		Msg("SSH check pending, waiting for auth")
 
 	return action, nil
@@ -683,7 +696,7 @@ func (ns *noiseServer) sshActionFollowUp(
 		)
 	}
 
-	reqLog = reqLog.With().Str("auth_id", authID.String()).Logger()
+	reqLog = reqLog.With().Str("auth_id", authID.Hidden()).Logger()
 
 	// A missing session or consumed verdict must never approve access.
 	// The caller checked that the policy still requires authentication;
@@ -696,7 +709,7 @@ func (ns *noiseServer) sshActionFollowUp(
 		)
 	}
 
-	auth, ok := ns.headscale.state.GetAuthCacheEntry(authID)
+	auth, ok := ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	if !ok {
 		return sessionGone("SSH check auth session missing; re-delegating")
 	}
@@ -709,7 +722,7 @@ func (ns *noiseServer) sshActionFollowUp(
 		return nil, NewHTTPError(
 			http.StatusBadRequest,
 			"auth session is not for SSH check",
-			fmt.Errorf("%w: %s", ErrSSHAuthSessionNotBound, authID),
+			fmt.Errorf("%w: %s", ErrSSHAuthSessionNotBound, authID.Hidden()),
 		)
 	}
 
@@ -731,11 +744,6 @@ func (ns *noiseServer) sshActionFollowUp(
 
 	superseded := auth.Park()
 
-	var (
-		verdict   types.AuthVerdict
-		verdictOK bool
-	)
-
 	select {
 	case <-ctx.Done():
 		// The client disconnected (or its request timed out) before the
@@ -752,15 +760,15 @@ func (ns *noiseServer) sshActionFollowUp(
 		// The newer request collects the verdict; this one re-delegates, as
 		// it would on a consumed verdict, without waiting for it.
 		return sessionGone("SSH check follow-up superseded; re-delegating")
-	case verdict, verdictOK = <-auth.WaitForAuth():
+	case <-auth.WaitForAuth():
 	}
 
-	ns.headscale.state.DeleteAuthCacheEntry(authID)
-
-	// FinishAuth buffers one verdict, then closes the channel. A closed
-	// receive yields the zero verdict, which Accept() reports as success,
-	// so a replayed follow-up would be approved even after a Reject.
-	if !verdictOK {
+	// A check vouches for one connection: only the follow-up that retires the
+	// session acts on its verdict, so a replay re-decides. Expiry retires the
+	// session itself and is refused to whoever waited.
+	verdict := auth.Verdict()
+	if !ns.headscale.state.DeleteAuthCacheEntry(authID, auth) &&
+		!errors.Is(verdict.Err, state.ErrRegistrationExpired) {
 		return sessionGone("SSH check verdict already consumed; re-delegating")
 	}
 
@@ -818,35 +826,12 @@ func (ns *noiseServer) PollNetMapHandler(
 
 	nv, err := ns.getAndValidateNode(mapRequest)
 	if err != nil {
-		// The node is gone, but the client does not know that. Tailscale
-		// clients treat every non-200 on the map path the same way and retry
-		// forever with loggedIn still set; only a self node whose KeyExpiry is
-		// in the past drives them to NeedsLogin. There is no MapResponse field
-		// that says "deleted", so reuse the expiry signal headscale already
-		// sends for expired nodes.
-		// See: https://github.com/juanfont/headscale/issues/3410
-		if errors.Is(err, errNodeNotInStore) && mapRequest.Stream {
-			expired := &tailcfg.MapResponse{
-				Node: &tailcfg.Node{
-					Key: mapRequest.NodeKey,
-					// Zero means that the key does not expire. Use a fixed,
-					// ancient non-zero value so this remains expired even when
-					// the client's clock is substantially behind the server.
-					KeyExpiry: time.Unix(1, 0).UTC(),
-					Expired:   true,
-				},
-				// This frame opens the stream in place of the initial map.
-				Debug: ns.headscale.cfg.TailcfgDebug(),
-			}
-
-			err = writeMapResponse(writer, mapRequest.Compress, true, expired)
-			if err != nil {
-				log.Error().Caller().Err(err).Msg("noise map handler: failed to write expired response for deleted node")
-			}
-
-			return
-		}
-
+		// A deleted node gets a bare 404, as Tailscale's control server sends;
+		// clients since 1.106 read it as removal and go to NeedsLogin. Do not
+		// answer with a netmap: clients reset their map backoff on every netmap,
+		// so one followed by the end of the stream is retried within
+		// milliseconds, forever.
+		// See: https://github.com/juanfont/headscale/issues/3688
 		httpError(writer, err)
 
 		return
@@ -932,7 +917,7 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 
 	nv, ok := ns.headscale.state.GetNodeByNodeKey(setDNS.NodeKey)
 	if !ok {
-		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore))
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", nil))
 
 		return
 	}
@@ -1083,6 +1068,16 @@ func (ns *noiseServer) RegistrationHandler(
 
 		resp, err := ns.headscale.handleRegister(req.Context(), registerRequest, ns.machineKey)
 		if err != nil {
+			// The client only retries, so this is the operator's one sign of a refused node.
+			e := log.Warn().Err(err).
+				Str(zf.MachineKey, ns.machineKey.ShortString()).
+				Str(zf.NodeKey, registerRequest.NodeKey.ShortString())
+			if registerRequest.Hostinfo != nil {
+				e = e.Str(zf.Hostname, registerRequest.Hostinfo.Hostname)
+			}
+
+			e.Msg("registration refused")
+
 			if httpErr, ok := errors.AsType[HTTPError](err); ok {
 				// Keep permanent errors in HTTP 200 so controlclient surfaces RegisterResponse.Error.
 				if httpErr.Code == http.StatusServiceUnavailable {
@@ -1117,17 +1112,14 @@ func (ns *noiseServer) RegistrationHandler(
 	}
 }
 
-// errNodeNotInStore distinguishes an unknown NodeKey from a NodeKey presented
-// by the wrong machine key. Both are answered with 404, but only the former
-// means the node is gone and its client should re-authenticate.
-var errNodeNotInStore = errors.New("node not found")
-
 // getAndValidateNode retrieves the node from the in-memory NodeStore using the
 // NodeKey and validates that it matches the MachineKey from the Noise session.
+// Its 404s end a client's session: clients read a map 404 as removal from the
+// tailnet, so a node that still exists must never be answered with one.
 func (ns *noiseServer) getAndValidateNode(mapRequest tailcfg.MapRequest) (types.NodeView, error) {
 	nv, ok := ns.headscale.state.GetNodeByNodeKey(mapRequest.NodeKey)
 	if !ok {
-		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore)
+		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node not found", nil)
 	}
 
 	// Validate that the MachineKey in the Noise session matches the one associated with the NodeKey.
@@ -1151,4 +1143,99 @@ func (ns *noiseServer) recordLastControlAddress(node types.NodeView, remoteAddr 
 	if err != nil {
 		log.Error().Err(err).EmbedObject(node).Msg("could not persist node control connection address")
 	}
+}
+
+// tunnels holds the open Noise tunnels. They are hijacked and each runs its
+// own HTTP/2 server, which the outer server's Shutdown does not reach, so
+// shutdown closes them itself, after the map sessions on them ended.
+type tunnels struct {
+	mu     sync.Mutex
+	closed bool
+	open   map[*trackedConn]struct{}
+
+	// running holds the requests in flight on the tunnels; they may write
+	// state, so closeAll waits for them.
+	running sync.WaitGroup
+}
+
+// add tracks c until it closes; false once shutdown closed the tunnels.
+func (t *tunnels) add(c net.Conn) (net.Conn, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed {
+		return nil, false
+	}
+
+	if t.open == nil {
+		t.open = make(map[*trackedConn]struct{})
+	}
+
+	tc := &trackedConn{Conn: c, tunnels: t}
+	t.open[tc] = struct{}{}
+
+	return tc, true
+}
+
+// handler counts the requests of next as running on the tunnels, and
+// refuses new ones once they are closed.
+func (t *tunnels) handler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.mu.Lock()
+
+		if t.closed {
+			t.mu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+
+			return
+		}
+
+		t.running.Add(1)
+		t.mu.Unlock()
+
+		defer t.running.Done()
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// closeAll closes every open tunnel, refuses new ones and new requests, and
+// waits until ctx ends for the requests still running.
+func (t *tunnels) closeAll(ctx context.Context) {
+	t.mu.Lock()
+	t.closed = true
+	open := t.open
+	t.open = nil
+	t.mu.Unlock()
+
+	for c := range open {
+		_ = c.Conn.Close()
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		t.running.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Warn().Msg("Noise requests still running at the shutdown deadline; closing state anyway")
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+
+	tunnels *tunnels
+}
+
+func (c *trackedConn) Close() error {
+	c.tunnels.mu.Lock()
+	delete(c.tunnels.open, c)
+	c.tunnels.mu.Unlock()
+
+	return c.Conn.Close()
 }

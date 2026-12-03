@@ -20,12 +20,17 @@ adoolaard
 adriangoransson
 aluxima
 alynxzhou
+andrew-kurin
+andrewyager
 apollo13
 aradng
 arcticlampyrid
 arkie arkie
 arpitjain099
+azrikahar
+barnes-c
 bobelev
+c4software
 chibanglw
 christian-heusel
 cjstate
@@ -69,6 +74,7 @@ kazauwa
 korfuri
 kradalby
 larrasket
+lingyicute
 linsomniac
 lukas-runge
 lyc8503

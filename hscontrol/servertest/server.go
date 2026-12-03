@@ -13,17 +13,19 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	hscontrol "github.com/juanfont/headscale/hscontrol"
+	"github.com/juanfont/headscale/hscontrol/config"
 	hsdns "github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
 	"tailscale.com/net/memnet"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/dnstype"
 )
 
 // TestServer is an in-process Headscale control server suitable for
@@ -35,11 +37,18 @@ type TestServer struct {
 	App *hscontrol.Headscale
 	URL string
 
+	// SocketPath is a real unix socket that serves the APIs as the socket
+	// of `headscale serve` does: no TLS, no credential.
+	SocketPath string
+
 	memNet     *memnet.Network
 	ln         net.Listener
 	httpServer *http.Server
-	st         *state.State
-	cfg        *types.Config
+	// socketServer serves SocketPath; socketClient reaches it.
+	socketServer *http.Server
+	socketClient *http.Client
+	st           *state.State
+	cfg          *types.Config
 }
 
 // ServerOption configures a [TestServer].
@@ -52,6 +61,7 @@ type serverConfig struct {
 	nodeExpiry            time.Duration
 	batcherWorkers        int
 	nodeStoreBatchTimeout time.Duration
+	registerCacheExpiry   time.Duration
 	taildropEnabled       bool
 	logTailEnabled        bool
 	realListener          bool
@@ -59,6 +69,10 @@ type serverConfig struct {
 	dnsResolvers          []string
 	certProvider          hsdns.Provider
 	prefixV4              netip.Prefix
+	// revokedRetention is nil for the default; 0 is a value of its own.
+	revokedRetention *time.Duration
+	policyFile       string
+	connectedSeen    func() time.Time
 }
 
 func defaultServerConfig() *serverConfig {
@@ -70,6 +84,17 @@ func defaultServerConfig() *serverConfig {
 		taildropEnabled:  true,
 		prefixV4:         netip.MustParsePrefix("100.64.0.0/10"),
 	}
+}
+
+// WithConnectedSeen sets the last seen that API v0 reports for a connected
+// node, so the minute a test expects is the one the server prints.
+func WithConnectedSeen(now func() time.Time) ServerOption {
+	return func(c *serverConfig) { c.connectedSeen = now }
+}
+
+// WithPolicyFile reads the policy from path, and watches it as a server does.
+func WithPolicyFile(path string) ServerOption {
+	return func(c *serverConfig) { c.policyFile = path }
 }
 
 // WithBatchDelay sets the batcher's change coalescing delay.
@@ -94,6 +119,12 @@ func WithNodeStoreBatchTimeout(d time.Duration) ServerOption {
 	return func(c *serverConfig) { c.nodeStoreBatchTimeout = d }
 }
 
+// WithRegisterCacheExpiration sets how long an auth request waits for an
+// answer.
+func WithRegisterCacheExpiration(d time.Duration) ServerOption {
+	return func(c *serverConfig) { c.registerCacheExpiry = d }
+}
+
 // WithEphemeralTimeout sets the ephemeral node inactivity timeout.
 func WithEphemeralTimeout(d time.Duration) ServerOption {
 	return func(c *serverConfig) { c.ephemeralTimeout = d }
@@ -102,6 +133,12 @@ func WithEphemeralTimeout(d time.Duration) ServerOption {
 // WithNodeExpiry sets the default node key expiry duration.
 func WithNodeExpiry(d time.Duration) ServerOption {
 	return func(c *serverConfig) { c.nodeExpiry = d }
+}
+
+// WithRevokedRetention sets credentials.revoked_retention; 0 keeps the
+// record of a revoked credential for ever.
+func WithRevokedRetention(d time.Duration) ServerOption {
+	return func(c *serverConfig) { c.revokedRetention = &d }
 }
 
 // WithRealListener binds the HTTP API to a real loopback TCP port instead of
@@ -121,8 +158,7 @@ func WithTaildropEnabled(enabled bool) ServerOption {
 	return func(c *serverConfig) { c.taildropEnabled = enabled }
 }
 
-// WithMagicDNS enables MagicDNS under domain, so map responses carry a
-// [tailcfg.DNSConfig].
+// WithMagicDNS enables MagicDNS under domain.
 func WithMagicDNS(domain string) ServerOption {
 	return func(c *serverConfig) { c.magicDNSDomain = domain }
 }
@@ -139,8 +175,8 @@ func WithCertificates(provider hsdns.Provider) ServerOption {
 	return func(c *serverConfig) { c.certProvider = provider }
 }
 
-// WithDNSResolvers sets the global DNS resolvers, so map responses carry a
-// [tailcfg.DNSConfig].
+// WithDNSResolvers sets the global DNS resolvers, overriding the nodes'
+// local DNS.
 func WithDNSResolvers(addrs ...string) ServerOption {
 	return func(c *serverConfig) { c.dnsResolvers = addrs }
 }
@@ -167,61 +203,94 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 	prefixV4 := sc.prefixV4
 	prefixV6 := netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 
-	cfg := types.Config{
-		// Placeholder; updated below once the in-memory server starts.
-		ServerURL:           "http://localhost:0",
-		NoisePrivateKeyPath: tmpDir + "/noise_private.key",
-		Node: types.NodeConfig{
-			Expiry: sc.nodeExpiry,
-			Ephemeral: types.EphemeralConfig{
-				InactivityTimeout: sc.ephemeralTimeout,
-			},
-		},
-		PrefixV4:     &prefixV4,
-		PrefixV6:     &prefixV6,
-		IPAllocation: types.IPAllocationStrategySequential,
-		Database: types.DatabaseConfig{
-			Type: "sqlite3",
-			Sqlite: types.SqliteConfig{
-				Path: tmpDir + "/headscale_test.db",
-			},
-		},
-		Policy: types.PolicyConfig{
-			Mode: types.PolicyModeDB,
-		},
-		Taildrop: types.TaildropConfig{Enabled: sc.taildropEnabled},
-		LogTail:  types.LogTailConfig{Enabled: sc.logTailEnabled},
-		Tuning: types.Tuning{
-			BatchChangeDelay:               sc.batchDelay,
-			BatcherWorkers:                 sc.batcherWorkers,
-			NodeMapSessionBufferedChanSize: sc.bufferedChanSize,
-			NodeStoreBatchTimeout:          sc.nodeStoreBatchTimeout,
-		},
+	cfg := config.Default()
+	// Placeholder; updated below once the in-memory server starts.
+	cfg.ServerURL = "http://localhost:0"
+	cfg.Noise.PrivateKeyPath = tmpDir + "/noise_private.key"
+	cfg.Node.Expiry = sc.nodeExpiry
+	cfg.Prefixes.V4 = &prefixV4
+	cfg.Prefixes.V6 = &prefixV6
+	cfg.Database.Type = types.DatabaseSqlite
+	cfg.Database.Sqlite.Path = tmpDir + "/headscale_test.db"
+	cfg.Policy.Mode = types.PolicyModeDB
+	// Tests never reach pkgs.tailscale.com.
+	cfg.AutoUpdate.CheckVersions = false
+	cfg.Taildrop.Enabled = sc.taildropEnabled
+	cfg.LogTail.Enabled = sc.logTailEnabled
+	cfg.Tuning.BatchChangeDelay = sc.batchDelay
+	cfg.Tuning.BatcherWorkers = sc.batcherWorkers
+	cfg.Tuning.NodeMapSessionBufferedChanSize = sc.bufferedChanSize
+
+	if sc.revokedRetention != nil {
+		cfg.Credentials.RevokedRetention = *sc.revokedRetention
 	}
 
-	if sc.magicDNSDomain != "" || len(sc.dnsResolvers) > 0 {
-		cfg.TailcfgDNSConfig = &tailcfg.DNSConfig{}
+	if sc.policyFile != "" {
+		cfg.Policy = types.PolicyConfig{Mode: types.PolicyModeFile, Path: sc.policyFile}
 	}
+
+	if sc.registerCacheExpiry > 0 {
+		cfg.Tuning.RegisterCacheExpiration = sc.registerCacheExpiry
+	}
+
+	if sc.nodeStoreBatchTimeout > 0 {
+		cfg.Tuning.NodeStoreBatchTimeout = sc.nodeStoreBatchTimeout
+	}
+
+	// Off unless an option sets them: tests get no DNS they did not ask
+	// for.
+	cfg.DNSConfig.MagicDNS = false
+	cfg.DNSConfig.OverrideLocalDNS = false
+	cfg.DNSConfig.BaseDomain = ""
 
 	if sc.magicDNSDomain != "" {
-		cfg.BaseDomain = sc.magicDNSDomain
-		cfg.TailcfgDNSConfig.Proxied = true
-		cfg.TailcfgDNSConfig.Domains = []string{sc.magicDNSDomain}
+		cfg.DNSConfig.MagicDNS = true
+		cfg.DNSConfig.BaseDomain = sc.magicDNSDomain
 	}
 
 	if sc.certProvider != nil {
-		cfg.DNSConfig.Certificates = types.CertificatesConfig{Enabled: true, Zone: cfg.BaseDomain}
-		cfg.DNSChallenge.Provider = sc.certProvider
+		cfg.DNSConfig.Certificates = types.CertificatesConfig{Enabled: true, Zone: cfg.DNSConfig.BaseDomain}
+		cfg.DNSConfig.Challenge.Provider = sc.certProvider
+		cfg.DNSConfig.Challenge.PropagationTimeout = 0
 	}
 
-	for _, addr := range sc.dnsResolvers {
-		cfg.TailcfgDNSConfig.Resolvers = append(cfg.TailcfgDNSConfig.Resolvers, &dnstype.Resolver{Addr: addr})
+	if len(sc.dnsResolvers) > 0 {
+		cfg.DNSConfig.OverrideLocalDNS = true
+		cfg.DNSConfig.Nameservers.Global = sc.dnsResolvers
 	}
 
-	app, err := hscontrol.NewHeadscale(&cfg)
+	return start(tb, cfg, sc.ephemeralTimeout, sc.realListener, sc.connectedSeen)
+}
+
+// NewServerFromConfig starts cfg, as loaded, as a test server. Only the
+// server URL, set to the in-memory listener, and the DERP map, set
+// in-process, differ from serving cfg; the DERP map is never fetched.
+// [hscontrol.Headscale.Serve] never runs: no configured listeners, no
+// scheduled tasks, and the unix socket is a temporary one, not
+// cfg.UnixSocket, so this is not `headscale serve`.
+func NewServerFromConfig(tb testing.TB, cfg types.Config) *TestServer {
+	tb.Helper()
+
+	return start(tb, cfg, cfg.Node.Ephemeral.InactivityTimeout, false, nil)
+}
+
+// start runs cfg through [hscontrol.NewHeadscale], then sets the ephemeral
+// timeout and starts the server's subsystems and listener.
+func start(tb testing.TB, cfg types.Config, ephemeralTimeout time.Duration, realListener bool, connectedSeen func() time.Time) *TestServer {
+	tb.Helper()
+
+	app, err := hscontrol.NewHeadscale(tb.Context(), &cfg)
 	if err != nil {
 		tb.Fatalf("servertest: NewHeadscale: %v", err)
 	}
+
+	if connectedSeen != nil {
+		app.SetConnectedSeenForTest(tb, connectedSeen)
+	}
+
+	// Validate's floor is for clients that reconnect over real networks;
+	// tests shorten it once the configuration has been validated.
+	cfg.Node.Ephemeral.InactivityTimeout = ephemeralTimeout
 
 	// Registered first so clients, HTTP, and background subsystems stop first.
 	tb.Cleanup(func() {
@@ -252,6 +321,7 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 	// Start subsystems.
 	app.StartBatcherForTest(tb)
 	app.StartEphemeralGCForTest(tb)
+	app.StartPolicyWatchForTest(tb)
 
 	// Start the HTTP server. By default it binds an in-memory network so all
 	// TCP connections stay in-process; WithRealListener swaps in a real loopback
@@ -261,7 +331,7 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 		ln         net.Listener
 	)
 
-	if sc.realListener {
+	if realListener {
 		var lc net.ListenConfig
 
 		ln, err = lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -280,16 +350,46 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 
 	go httpServer.Serve(ln) //nolint:errcheck // will return on Close
 
+	// Not tb.TempDir: a socket path is limited to about 100 bytes, and a test
+	// name can be longer.
+	socketDir, err := os.MkdirTemp("", "hs-sock-") //nolint:usetesting // see above
+	if err != nil {
+		tb.Fatalf("servertest: socket dir: %v", err)
+	}
+
+	tb.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+
+	socketPath := filepath.Join(socketDir, "headscale.sock")
+
+	socketLn, err := new(net.ListenConfig).Listen(context.Background(), "unix", socketPath)
+	if err != nil {
+		tb.Fatalf("servertest: socket: %v", err)
+	}
+
+	socketServer := &http.Server{
+		Handler:           app.SocketHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go socketServer.Serve(socketLn) //nolint:errcheck // will return on Close
+
 	serverURL := "http://" + ln.Addr().String()
 
 	ts := &TestServer{
-		App:        app,
-		URL:        serverURL,
-		memNet:     &memNetwork,
-		ln:         ln,
-		httpServer: httpServer,
-		st:         app.GetState(),
-		cfg:        &cfg,
+		App:          app,
+		URL:          serverURL,
+		SocketPath:   socketPath,
+		memNet:       &memNetwork,
+		ln:           ln,
+		httpServer:   httpServer,
+		socketServer: socketServer,
+		socketClient: &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "unix", socketPath)
+			},
+		}},
+		st:  app.GetState(),
+		cfg: &cfg,
 	}
 
 	tb.Cleanup(ts.Close)
@@ -314,6 +414,14 @@ func (s *TestServer) State() *state.State {
 func (s *TestServer) Close() {
 	s.httpServer.Close()
 	s.ln.Close()
+	s.socketServer.Close()
+	s.socketClient.CloseIdleConnections()
+}
+
+// SocketClient is an HTTP client that reaches the server through
+// SocketPath, whatever host a URL names.
+func (s *TestServer) SocketClient() *http.Client {
+	return s.socketClient
 }
 
 // MemNet returns the in-memory network used by this server,
@@ -323,9 +431,7 @@ func (s *TestServer) MemNet() *memnet.Network {
 }
 
 // SetExtraRecords replaces the extra DNS records and sends them to every
-// node, as a reload of dns.extra_records_path does. The server needs
-// [WithMagicDNS] or [WithDNSResolvers], which give it a DNS config to hold
-// them.
+// node, as a reload of dns.extra_records_path does.
 func (s *TestServer) SetExtraRecords(records []tailcfg.DNSRecord) {
 	s.cfg.SetExtraRecords(records)
 	s.App.Change(change.ExtraRecords())
@@ -345,6 +451,8 @@ func (s *TestServer) CreateUser(tb testing.TB, name string) *types.User {
 
 // ApproveAuth registers the pending login authID to user through the v1
 // API, as `headscale auth register` does.
+//
+// TODO(0.33): remove with /api/v1: register through API v0.
 func (s *TestServer) ApproveAuth(ctx context.Context, authID, user string) error {
 	apiKey, _, err := s.st.CreateAPIKey(nil)
 	if err != nil {

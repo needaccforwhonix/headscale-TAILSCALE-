@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/capver"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
@@ -106,9 +107,6 @@ func generateDNSConfig(
 	capMap tailcfg.NodeCapMap,
 ) *tailcfg.DNSConfig {
 	dnsConfig := cfg.CloneTailcfgDNSConfig()
-	if dnsConfig == nil {
-		return nil
-	}
 
 	profile := nextDNSProfileFromCapMap(capMap)
 	if profile != "" {
@@ -141,8 +139,8 @@ func generateDNSConfig(
 	// MagicDNS, base_domain can be a public domain whose names clients ask the
 	// exit node for, so node names stay readable. Reverse lookups stay open, as
 	// on Tailscale SaaS.
-	if dnsConfig.Proxied && cfg.BaseDomain != "" {
-		dnsConfig.ExitNodeFilteredSet = []string{"." + strings.ToLower(cfg.BaseDomain)}
+	if dnsConfig.Proxied && cfg.DNSConfig.BaseDomain != "" {
+		dnsConfig.ExitNodeFilteredSet = []string{"." + strings.ToLower(cfg.DNSConfig.BaseDomain)}
 	}
 
 	return dnsConfig
@@ -388,16 +386,26 @@ func (m *mapper) buildFromChange(
 		builder.WithSSHPolicy()
 	}
 
+	patches := m.filterVisiblePeerPatches(nodeID, resp.PeerPatches)
+	peersChanged := resp.PeersChanged
+
+	if capver.FirstPeerMutationOnly(capVer) {
+		var resend []types.NodeID
+
+		patches, resend = splitRepeatedMagicsockPatches(patches)
+		peersChanged = append(slices.Clone(peersChanged), resend...)
+	}
+
 	if resp.SendAllPeers {
 		peers := m.state.ListPeers(nodeID)
 		builder.WithUserProfiles(peers)
 		builder.WithPeers(peers)
 	} else {
-		if len(resp.PeersChanged) > 0 {
+		if len(peersChanged) > 0 {
 			// Visibility may leave none of the changed peers for this
 			// recipient; the profiles would then carry only its own
 			// user, which it already holds.
-			if peers := m.state.ListPeers(nodeID, resp.PeersChanged...); peers.Len() > 0 {
+			if peers := m.state.ListPeers(nodeID, peersChanged...); peers.Len() > 0 {
 				builder.WithUserProfiles(peers)
 				builder.WithPeerChanges(peers)
 			}
@@ -408,7 +416,6 @@ func (m *mapper) buildFromChange(
 		}
 	}
 
-	patches := m.filterVisiblePeerPatches(nodeID, resp.PeerPatches)
 	if len(patches) > 0 {
 		builder.WithPeerChangedPatch(patches)
 	}
@@ -445,6 +452,43 @@ func (m *mapper) filterVisiblePeerPatches(
 	return filterByVisible(visible, patches, func(p *tailcfg.PeerChange) tailcfg.NodeID {
 		return p.NodeID
 	})
+}
+
+// splitRepeatedMagicsockPatches takes out the patches of every peer that would
+// change magicsock (DERP or endpoints) more than once, for
+// [capver.FirstPeerMutationOnly] clients, and returns those peers to resend
+// whole. A whole peer comes with UserProfiles, which keeps the response off
+// the client's patch-only path, so magicsock gets the full netmap.
+func splitRepeatedMagicsockPatches(
+	patches []*tailcfg.PeerChange,
+) ([]*tailcfg.PeerChange, []types.NodeID) {
+	count := map[tailcfg.NodeID]int{}
+
+	for _, p := range patches {
+		if p.DERPRegion != 0 {
+			count[p.NodeID]++
+		}
+
+		if p.Endpoints != nil {
+			count[p.NodeID]++
+		}
+	}
+
+	var resend []types.NodeID
+
+	for id, n := range count {
+		if n > 1 {
+			resend = append(resend, types.NodeID(id)) //nolint:gosec // NodeID types are equivalent
+		}
+	}
+
+	if resend == nil {
+		return patches, nil
+	}
+
+	return slices.DeleteFunc(slices.Clone(patches), func(p *tailcfg.PeerChange) bool {
+		return count[p.NodeID] > 1
+	}), resend
 }
 
 // filterByVisible keeps only the items whose key resolves to a NodeID present

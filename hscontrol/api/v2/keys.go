@@ -2,12 +2,15 @@ package apiv2
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/juanfont/headscale/hscontrol/db"
 	"github.com/juanfont/headscale/hscontrol/scope"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 )
@@ -103,7 +106,7 @@ type (
 
 	listKeysInput struct {
 		Tailnet string `path:"tailnet"`
-		All     bool   `doc:"Without it, a token sees only the auth keys tokens made." query:"all"`
+		All     bool   `doc:"Without it, a token sees only the auth keys tokens made, and an admin API key sees no OAuth clients." query:"all"`
 	}
 
 	keyByIDInput struct {
@@ -172,7 +175,7 @@ func registerKeys(api huma.API, b Backend) {
 		Method:      http.MethodGet,
 		Path:        "/api/v2/tailnet/{tailnet}/keys",
 		Summary:     "List auth keys and OAuth clients",
-		Description: "A token sees the kinds it can read: `auth_keys:read` for auth keys, `oauth_keys:read` for OAuth clients (an admin API key sees all).",
+		Description: "A token sees the kinds it can read: `auth_keys:read` for auth keys, `oauth_keys:read` for OAuth clients. An admin API key sees every auth key, and OAuth clients only with `all=true`.",
 		Tags:        keysTags,
 		Security:    security,
 		Errors: []int{
@@ -181,48 +184,7 @@ func registerKeys(api huma.API, b Backend) {
 			http.StatusNotFound,
 		},
 	}, func(ctx context.Context, in *listKeysInput) (*listKeysOutput, error) {
-		err := requireDefaultTailnet(in.Tailnet)
-		if err != nil {
-			return nil, err
-		}
-
-		scopes, isOAuth := principalScopes(ctx)
-
-		out := &listKeysOutput{}
-		out.Body.Keys = []Key{}
-
-		// A token sees the key kinds it has read scope for; an admin key sees all.
-		if !isOAuth || scope.Grants(scope.Parse(scopes), scope.AuthKeysRead) {
-			keys, err := b.State.ListPreAuthKeys()
-			if err != nil {
-				return nil, huma.Error500InternalServerError("listing auth keys", err)
-			}
-
-			now := time.Now()
-
-			// As Tailscale lists them: never an invalid key, and to a token
-			// without all=true only the keys tokens made.
-			for i := range keys {
-				if !keyVisibleInList(&keys[i], now, isOAuth, in.All) {
-					continue
-				}
-
-				out.Body.Keys = append(out.Body.Keys, keyFromStored(&keys[i]))
-			}
-		}
-
-		if !isOAuth || scope.Grants(scope.Parse(scopes), scope.OAuthKeysRead) {
-			clients, err := b.State.ListOAuthClients()
-			if err != nil {
-				return nil, huma.Error500InternalServerError("listing oauth clients", err)
-			}
-
-			for i := range clients {
-				out.Body.Keys = append(out.Body.Keys, oauthClientToKey(&clients[i], ""))
-			}
-		}
-
-		return out, nil
+		return listKeys(ctx, b, in)
 	})
 
 	huma.Register(api, huma.Operation{
@@ -289,11 +251,16 @@ func registerKeys(api huma.API, b Backend) {
 			return nil, err
 		}
 
-		// Gated on oauth_keys (write) for the same no-existence-oracle reason as
-		// getKey: a token without it must not learn that an id is an OAuth client.
-		if requireKeyScope(ctx, scope.OAuthKeys) == nil {
+		// Gated on oauth_keys:read for the same no-existence-oracle reason as
+		// getKey; a reader that may not write is then refused (probe-U U5k).
+		if requireKeyScope(ctx, scope.OAuthKeysRead) == nil {
 			_, err = b.State.GetOAuthClientByClientID(in.KeyID)
 			if err == nil {
+				err = requireKeyScope(ctx, scope.OAuthKeys)
+				if err != nil {
+					return nil, err
+				}
+
 				err = b.State.RevokeOAuthClient(in.KeyID)
 				if err != nil {
 					return nil, mapError("deleting oauth client", err)
@@ -325,6 +292,65 @@ func registerKeys(api huma.API, b Backend) {
 	})
 }
 
+func listKeys(ctx context.Context, b Backend, in *listKeysInput) (*listKeysOutput, error) {
+	err := requireDefaultTailnet(in.Tailnet)
+	if err != nil {
+		return nil, err
+	}
+
+	scopes, isOAuth := principalScopes(ctx)
+	readAuth := !isOAuth || scope.Grants(scope.Parse(scopes), scope.AuthKeysRead)
+	readClients := !isOAuth || scope.Grants(scope.Parse(scopes), scope.OAuthKeysRead)
+
+	// As Tailscale (probe-U U5m): a token that can read no kind of key.
+	if !readAuth && !readClients {
+		return nil, huma.Error403Forbidden(errNotEnoughPermissions)
+	}
+
+	out := &listKeysOutput{}
+	out.Body.Keys = []Key{}
+
+	// A token sees the key kinds it has read scope for; an admin key sees all.
+	if readAuth {
+		keys, err := b.State.ListPreAuthKeys()
+		if err != nil {
+			return nil, huma.Error500InternalServerError("listing auth keys", err)
+		}
+
+		now := time.Now()
+
+		// As Tailscale lists them: never an invalid key, and to a token
+		// without all=true only the keys tokens made.
+		for i := range keys {
+			if !keyVisibleInList(&keys[i], now, isOAuth, in.All) {
+				continue
+			}
+
+			out.Body.Keys = append(out.Body.Keys, keyFromStored(&keys[i]))
+		}
+	}
+
+	// As Tailscale (probe-T H5, H7b; probe-U U6): an admin key lists clients
+	// only with all=true, a token whenever it may read them, and a revoked
+	// client never.
+	if readClients && (isOAuth || in.All) {
+		clients, err := b.State.ListOAuthClients()
+		if err != nil {
+			return nil, huma.Error500InternalServerError("listing oauth clients", err)
+		}
+
+		for i := range clients {
+			if clients[i].Revoked != nil {
+				continue
+			}
+
+			out.Body.Keys = append(out.Body.Keys, oauthClientToKey(&clients[i], ""))
+		}
+	}
+
+	return out, nil
+}
+
 func keyVisibleInList(key *types.PreAuthKey, now time.Time, isOAuth, all bool) bool {
 	if key.ValidAt(now) != nil {
 		return false
@@ -342,7 +368,7 @@ func requireKeyScope(ctx context.Context, need scope.Scope) error {
 	}
 
 	if !scope.Grants(scope.Parse(scopes), need) {
-		return huma.Error403Forbidden("token is missing the required scope " + string(need))
+		return scopeRefusal(scope.Parse(scopes), need)
 	}
 
 	return nil
@@ -354,8 +380,13 @@ func requireCreateKeyScope(api huma.API) func(huma.Context, func(huma.Context)) 
 	return func(ctx huma.Context, next func(huma.Context)) {
 		if requireKeyScope(ctx.Context(), scope.AuthKeys) != nil &&
 			requireKeyScope(ctx.Context(), scope.OAuthKeys) != nil {
-			_ = huma.WriteErr(api, ctx, http.StatusForbidden,
-				"token is missing the required scope auth_keys or oauth_keys")
+			status, message := http.StatusNotFound, "not found"
+			if requireKeyScope(ctx.Context(), scope.AuthKeysRead) == nil ||
+				requireKeyScope(ctx.Context(), scope.OAuthKeysRead) == nil {
+				status, message = http.StatusForbidden, errNotEnoughPermissions
+			}
+
+			_ = huma.WriteErr(api, ctx, status, message)
 
 			return
 		}
@@ -390,35 +421,41 @@ func createAuthKey(ctx context.Context, b Backend, body CreateKeyRequest) (*keyO
 
 	var userID *types.UserID
 
+	// checkTags reads the policy; it runs under the lock of every policy
+	// write, so the key is stored under the policy that allowed it.
+	checkTags := func(state.TagPolicy) error { return nil }
+
 	switch {
 	case len(create.Tags) > 0:
-		// A key minted by an OAuth token may only carry tags within the token's
-		// grant (held directly, or owned by a held tag) and defined in policy,
-		// matching SetNodeTags. An admin key keeps the historical behaviour of
-		// validating only tag syntax (db.validateACLTags), and records its
-		// user as the key's creator.
+		// Every tag must be defined in policy, also for an admin key (probe-A
+		// A1). A key minted by an OAuth token may only carry tags within the
+		// token's grant (held directly, or owned by a held tag), matching
+		// SetNodeTags. An admin key records its user as the key's creator.
+		checkTags = func(pol state.TagPolicy) error {
+			err := undefinedTagsRefused(pol, create.Tags)
+			if err != nil {
+				return err
+			}
+
+			if isOAuth {
+				if refused := unownedTags(pol, create.Tags, tokenTags); len(refused) > 0 {
+					return tagsRefused("", refused)
+				}
+			}
+
+			return nil
+		}
+
 		if !isOAuth {
 			if uid, ok := ownerUser(ctx); ok {
 				userID = &uid
 			}
 		}
 
-		if isOAuth {
-			for _, tag := range create.Tags {
-				if !b.State.TagExists(tag) {
-					return nil, huma.Error400BadRequest("tag " + tag + " is not defined in policy")
-				}
-			}
-
-			if refused := unownedTags(b, create.Tags, tokenTags); len(refused) > 0 {
-				return nil, tagsRefused("", refused)
-			}
-		}
-
 	case isOAuth:
 		// OAuth-minted keys are tailnet/tag-owned; an untagged (user-owned) key
-		// cannot be created from a token.
-		return nil, huma.Error403Forbidden("an OAuth client must create tagged auth keys")
+		// cannot be created from a token (probe-U U2d, U2e).
+		return nil, huma.Error400BadRequest("tailnet-owned auth key must have tags set")
 
 	default:
 		uid, ok := ownerUser(ctx)
@@ -433,27 +470,34 @@ func createAuthKey(ctx context.Context, b Backend, body CreateKeyRequest) (*keyO
 
 	expiration := time.Now().Add(expiryDuration(body.ExpirySeconds))
 
-	createKey := b.State.CreatePreAuthKey
-	if isOAuth {
-		createKey = b.State.CreateTokenPreAuthKey
+	k := db.NewPreAuthKey{
+		User:        userID,
+		Tags:        create.Tags,
+		Reusable:    create.Reusable,
+		Ephemeral:   create.Ephemeral,
+		Expiration:  &expiration,
+		Description: body.Description,
+		ByToken:     isOAuth,
 	}
 
-	pak, err := createKey(
-		userID,
-		create.Reusable,
-		create.Ephemeral,
-		&expiration,
-		create.Tags,
-	)
-	if err != nil {
+	// The maker, for /api/headscale/v0's createdBy; no answer here shows it.
+	if uid, ok := ownerUser(ctx); ok && !isOAuth {
+		k.CreatedBy = &uid
+	}
+
+	var refused error
+
+	_, pak, err := b.State.CreateAuthKeyIf(k, func(pol state.TagPolicy) error {
+		refused = checkTags(pol)
+
+		return refused
+	})
+
+	switch {
+	case refused != nil:
+		return nil, refused
+	case err != nil:
 		return nil, mapError("creating auth key", err)
-	}
-
-	if body.Description != "" {
-		err := b.State.SetPreAuthKeyDescription(pak.ID, body.Description)
-		if err != nil {
-			return nil, huma.Error500InternalServerError("setting auth key description", err)
-		}
 	}
 
 	return &keyOutput{Body: keyFromNew(pak, body)}, nil
@@ -479,55 +523,60 @@ func createOAuthClient(ctx context.Context, b Backend, body CreateKeyRequest) (*
 		)
 	}
 
-	// A client created by an OAuth token may not be granted authority the token
-	// lacks: its scopes must each be within the token's grant, and its tags within
-	// the token's tags and defined in policy (matching SetNodeTags). Otherwise an
-	// oauth_keys token could mint an all-access client and escalate. An admin API
-	// key (not an OAuth token) is unrestricted and keeps the historical tag
-	// behaviour (syntax-only validation).
+	// A client created by an OAuth token may not be granted a scope the token
+	// lacks, or an oauth_keys token could mint an all-access client and
+	// escalate. Its tags must be within the token's tags. Every caller, an admin
+	// API key too, may only name tags defined in policy (probe-R).
 	if tokenScopes, isOAuth := principalScopes(ctx); isOAuth {
+		var refused []string
+
 		for _, s := range body.Scopes {
 			if !scope.Grants(scope.Parse(tokenScopes), scope.Scope(s)) {
-				return nil, huma.Error403Forbidden(
-					"client may not be granted scope " + s + " beyond the creating token",
-				)
+				refused = append(refused, s)
 			}
 		}
 
-		tokenTags, _ := principalTags(ctx)
-
-		// An untagged "all" client may mint tokens for any tag (narrowTags), so a
-		// tag-limited token would escape its tags one client away.
-		if len(tokenTags) > 0 && canAssignAnyTag(body.Tags, body.Scopes) {
-			return nil, huma.Error403Forbidden(
-				"client may not be granted scope all without tags by a tagged token",
-			)
-		}
-
-		for _, tag := range body.Tags {
-			if !b.State.TagExists(tag) {
-				return nil, huma.Error400BadRequest("tag " + tag + " is not defined in policy")
-			}
-		}
-
-		if refused := unownedTags(b, body.Tags, tokenTags); len(refused) > 0 {
-			return nil, tagsRefused("", refused)
+		if len(refused) > 0 {
+			return nil, huma.Error403Forbidden(fmt.Sprintf("actor cannot set scopes: %v", refused))
 		}
 	}
 
-	var creator *uint
+	c := db.NewOAuthClient{Scopes: body.Scopes, Tags: body.Tags, Description: body.Description}
 
 	if uid, ok := ownerUser(ctx); ok {
-		u := uint(uid)
-		creator = &u
+		c.CreatedBy = &uid
 	}
 
-	secret, client, err := b.State.CreateOAuthClient(body.Scopes, body.Tags, body.Description, creator)
-	if err != nil {
+	// The tag checks read the policy; they run under the lock of every
+	// policy write, so the client is stored under the policy that allowed it.
+	var refused error
+
+	stored, secret, err := b.State.CreateOAuthClientIf(c, func(pol state.TagPolicy) error {
+		refused = undefinedTagsRefused(pol, body.Tags)
+		if refused != nil {
+			return refused
+		}
+
+		// A tagged token may still create an untagged "all" client, whose
+		// tokens then take any tag: Tailscale allows it (probe-U U1a,
+		// U1h-U1j).
+		if tokenTags, isOAuth := principalTags(ctx); isOAuth {
+			if unowned := unownedTags(pol, body.Tags, tokenTags); len(unowned) > 0 {
+				refused = tagsRefused("", unowned)
+			}
+		}
+
+		return refused
+	})
+
+	switch {
+	case refused != nil:
+		return nil, refused
+	case err != nil:
 		return nil, mapError("creating oauth client", err)
 	}
 
-	return &keyOutput{Body: oauthClientToKey(client, secret)}, nil
+	return &keyOutput{Body: oauthClientToKey(db.OAuthClientFromCredential(stored), secret)}, nil
 }
 
 // findKeyByID looks up a stored pre-auth key by its (stringified) id with a

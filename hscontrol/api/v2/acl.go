@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
@@ -16,7 +17,6 @@ import (
 	"github.com/juanfont/headscale/hscontrol/scope"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/tailscale/hujson"
 )
 
@@ -126,19 +126,48 @@ func registerACL(api huma.API, b Backend) {
 			)
 		}
 
-		if in.IfMatch != "" {
-			current, err := currentPolicy(b)
-			if err != nil {
-				return nil, err
-			}
+		// Checked first, tests included, so an invalid policy is refused
+		// before a stale ETag, as this API always answered.
+		prep, err := b.State.PreparePolicy(in.RawBody)
+		if err != nil {
+			return nil, mapError("setting policy", err)
+		}
 
-			if !etagMatches(in.IfMatch, current) {
-				return nil, huma.Error412PreconditionFailed("precondition failed, invalid old hash")
+		// Compared under the policy lock, so two writers holding the same
+		// ETag cannot both pass, with the stored policy GET hands out.
+		var (
+			match   func(state.PolicyDocument) bool
+			loadErr error
+		)
+
+		if in.IfMatch != "" {
+			match = func(state.PolicyDocument) bool { //nolint:contextcheck // the read has a deadline of its own, under the policy lock
+				stored, err := b.State.StoredPolicy()
+				if err != nil && !errors.Is(err, types.ErrPolicyNotFound) {
+					loadErr = err
+
+					return false
+				}
+
+				data := defaultPolicy
+				if stored != nil && stored.Data != "" {
+					data = stored.Data
+				}
+
+				return etagMatches(in.IfMatch, []byte(data))
 			}
 		}
 
-		updated, cs, err := b.State.UpdatePolicy(in.RawBody)
+		updated, cs, err := b.State.WritePolicyIf(prep, match) //nolint:contextcheck // the policy store has a deadline of its own, under the policy lock
 		b.Change(cs...)
+
+		if loadErr != nil {
+			return nil, mapError("setting policy", fmt.Errorf("loading policy: %w", loadErr))
+		}
+
+		if errors.Is(err, state.ErrPolicyPrecondition) {
+			return nil, huma.Error412PreconditionFailed("precondition failed, invalid old hash")
+		}
 
 		if err != nil {
 			return nil, mapError("setting policy", err)
@@ -221,7 +250,7 @@ func currentPolicy(b Backend) ([]byte, error) {
 		return []byte(p.Data), nil
 
 	case types.PolicyModeFile:
-		path := util.AbsolutePathFromConfigPath(b.Cfg.Policy.Path)
+		path := b.Cfg.AbsPath(b.Cfg.Policy.Path)
 		if path == "" {
 			return []byte(defaultPolicy), nil
 		}

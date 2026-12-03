@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -67,30 +66,11 @@ func TestHandleVerifyRequest_OversizedBodyRejected(t *testing.T) {
 // WriteHeader on first Write locks in a sniffed content type and the
 // later Header().Set becomes a no-op.
 func TestVerifyHandler_SuccessSetsJSONContentType(t *testing.T) {
-	tmpDir := t.TempDir()
+	cfg := validConfig(t)
 
-	prefixV4 := netip.MustParsePrefix("100.64.0.0/10")
-	prefixV6 := netip.MustParsePrefix("fd7a:115c:a1e0::/48")
-
-	cfg := &types.Config{
-		ServerURL:           "http://localhost:0",
-		NoisePrivateKeyPath: tmpDir + "/noise_private.key",
-		PrefixV4:            &prefixV4,
-		PrefixV6:            &prefixV6,
-		IPAllocation:        types.IPAllocationStrategySequential,
-		Database: types.DatabaseConfig{
-			Type: "sqlite3",
-			Sqlite: types.SqliteConfig{
-				Path: tmpDir + "/headscale_test.db",
-			},
-		},
-		Policy: types.PolicyConfig{
-			Mode: types.PolicyModeDB,
-		},
-	}
-
-	h, err := NewHeadscale(cfg)
+	h, err := NewHeadscale(t.Context(), &cfg)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.state.Close() })
 
 	reqBody, err := json.Marshal(tailcfg.DERPAdmitClientRequest{
 		NodePublic: key.NewNode().Public(),
@@ -370,6 +350,13 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
 // entries returns the logged lines whose message is msg.
 func (b *logBuffer) entries(t *testing.T, msg string) []map[string]any {
 	t.Helper()
@@ -560,4 +547,51 @@ func TestErrForLog(t *testing.T) {
 
 	long := fmt.Errorf("parsing %q: %w", strings.Repeat("x", 4000), errTestUnexpected)
 	requireClipped(t, long.Error(), errForLog(long).Error())
+}
+
+// TestWebAuthPagesCarryTheID: the web provider's pages hand the auth ID to
+// the person who opened its link, who runs the command they print.
+func TestWebAuthPagesCarryTheID(t *testing.T) {
+	provider := NewAuthProviderWeb("https://headscale.example")
+	id := types.MustAuthID()
+
+	require.Equal(t, "https://headscale.example/register/"+id.Raw(), provider.RegisterURL(id))
+	require.Equal(t, "https://headscale.example/auth/"+id.Raw(), provider.AuthURL(id))
+
+	for path, handler := range map[string]http.HandlerFunc{
+		"headscale auth register " + id.Raw() + " USERNAME": provider.RegisterHandler,
+		"headscale auth approve " + id.Raw():                provider.AuthHandler,
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("auth_id", id.Raw())
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Contains(t, rec.Body.String(), path)
+	}
+}
+
+// TestReadyHandler: /ready fails while the server starts or drains, so a
+// load balancer sends it no new client, and passes in between. /health is
+// liveness and does not follow it.
+func TestReadyHandler(t *testing.T) {
+	app := createTestApp(t)
+
+	get := func() int {
+		rec := httptest.NewRecorder()
+		app.ReadyHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusServiceUnavailable, get(), "starting")
+
+	app.ready.Store(true)
+	assert.Equal(t, http.StatusOK, get(), "ready")
+
+	app.ready.Store(false)
+	assert.Equal(t, http.StatusServiceUnavailable, get(), "draining")
 }
